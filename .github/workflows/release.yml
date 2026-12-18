@@ -9,6 +9,10 @@ on:
         description: Release tag to publish, for example v0.2.12
         required: true
         type: string
+      dry_run:
+        description: Preview the ClawHub artifact without publishing to either registry
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -17,7 +21,10 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    env:
+      PREVIEW: ${{ github.repository != 'comet-ml/opik-openclaw' || inputs.dry_run == true }}
     outputs:
+      preview: ${{ env.PREVIEW }}
       package_name: ${{ steps.verify.outputs.package_name }}
       package_version: ${{ steps.verify.outputs.package_version }}
       tag_name: ${{ steps.verify.outputs.tag_name }}
@@ -31,7 +38,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: refs/tags/${{ inputs.tag || github.event.release.tag_name }}
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -73,6 +80,7 @@ jobs:
 
       - name: Check if this version is already published to npm
         id: npm_exists
+        if: env.PREVIEW != 'true'
         run: |
           if npm view "${{ steps.verify.outputs.package_name }}@${{ steps.verify.outputs.package_version }}" version >/dev/null 2>&1; then
             echo "already_published=true" >> "$GITHUB_OUTPUT"
@@ -82,6 +90,7 @@ jobs:
 
       - name: Check if this version is already published to ClawHub
         id: clawhub_exists
+        if: env.PREVIEW != 'true'
         env:
           PACKAGE_NAME: ${{ steps.verify.outputs.package_name }}
           PACKAGE_VERSION: ${{ steps.verify.outputs.package_version }}
@@ -149,15 +158,15 @@ jobs:
         if: steps.npm_exists.outputs.already_published != 'true' || steps.clawhub_exists.outputs.already_published != 'true'
         run: npm run pack:check
 
-      - name: Pack npm release artifact
+      - name: Pack release artifact for both registries
         id: pack
-        if: steps.npm_exists.outputs.already_published != 'true'
+        if: steps.npm_exists.outputs.already_published != 'true' || steps.clawhub_exists.outputs.already_published != 'true'
         run: |
           TARBALL_NAME="$(npm pack --json | jq -r '.[0].filename')"
           echo "tarball_name=$TARBALL_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Upload npm release artifact
-        if: steps.npm_exists.outputs.already_published != 'true'
+      - name: Upload release artifact
+        if: steps.npm_exists.outputs.already_published != 'true' || steps.clawhub_exists.outputs.already_published != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: npm-release-tarball
@@ -171,7 +180,7 @@ jobs:
 
   publish-npm:
     needs: validate
-    if: needs.validate.outputs.npm_already_published != 'true'
+    if: needs.validate.outputs.preview == 'false' && needs.validate.outputs.npm_already_published != 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -204,20 +213,20 @@ jobs:
 
   publish-clawhub:
     needs: validate
-    if: needs.validate.outputs.clawhub_already_published != 'true'
+    if: needs.validate.outputs.clawhub_already_published != 'true' && !github.event.release.prerelease
     permissions:
+      actions: read
       contents: read
       id-token: write
-    uses: ./.github/workflows/clawhub-package-publish.yml
+    uses: openclaw/clawhub/.github/workflows/package-publish.yml@9b2fe558d26dd1f73fa7bed106fbc8d8eb93edfd
     with:
-      source: "."
-      dry_run: false
+      package_artifact_name: npm-release-tarball
+      dry_run: ${{ needs.validate.outputs.preview != 'false' }}
       owner: opik
       family: code-plugin
-      ref: ${{ needs.validate.outputs.tag_name }}
       version: ${{ needs.validate.outputs.package_version }}
       source_repo: ${{ github.repository }}
       source_commit: ${{ needs.validate.outputs.source_commit }}
       source_ref: refs/tags/${{ needs.validate.outputs.tag_name }}
     secrets:
-      clawhub_token: ${{ secrets.CLAWHUB_TOKEN }}
+      clawhub_token: ${{ needs.validate.outputs.preview == 'false' && secrets.CLAWHUB_TOKEN || '' }}

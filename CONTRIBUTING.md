@@ -77,6 +77,8 @@ gh pr view --web
 
 - Publish source of truth is GitHub Release + `.github/workflows/release.yml`.
 - Release tags must match `package.json` version exactly as `v<version>`.
+- To preview an existing tag, run **Actions → Release → Run workflow** from `main` with `dry_run` checked. Inspect the ClawHub publish JSON and Plugin Inspector artifacts. Neither registry is updated.
+- Stable GitHub releases send the same tested tarball to npm and ClawHub. To retry a tag, run the workflow with `dry_run` unchecked. Each registry keeps its own existing-version check. ClawHub needs a valid `CLAWHUB_TOKEN` for the `opik` publisher.
 
 ## Commit and review expectations
 
