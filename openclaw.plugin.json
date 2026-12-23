@@ -1,5 +1,8 @@
 {
   "id": "opik-openclaw",
+  "homepage": "https://www.comet.com/site/products/opik/",
+  "privacyPolicyUrl": "https://www.comet.com/site/privacy-policy/",
+  "termsOfServiceUrl": "https://www.comet.com/site/terms-of-service/",
   "name": "Opik",
   "description": "Export OpenClaw LLM traces to Opik",
   "activation": {
