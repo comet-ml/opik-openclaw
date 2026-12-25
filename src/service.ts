@@ -50,6 +50,10 @@ const subagentSpanHosts = new Map<
   string,
   { hostSessionKey: string; active: ActiveTrace; span: Span }
 >();
+// Spans of subagents that were still running when the requester's trace closed, by child
+// session key. Background subagents usually outlive the turn that spawned them.
+const detachedSubagentSpans = new Map<string, Span>();
+const MAX_DETACHED_SUBAGENT_SPANS = 1000;
 const sessionByAgentId = new Map<string, string>();
 let cleanup: (() => void) | null = null;
 let spanSeq = 0;
@@ -112,6 +116,7 @@ function resetSharedRuntimeState(): void {
   client = null;
   activeTraces.clear();
   subagentSpanHosts.clear();
+  detachedSubagentSpans.clear();
   sessionByAgentId.clear();
   cleanup = null;
   spanSeq = 0;
@@ -255,6 +260,7 @@ export function createOpikService(
     active: ActiveTrace,
     span: Span,
   ): void {
+    detachedSubagentSpans.delete(sessionKey);
     subagentSpanHosts.set(sessionKey, { hostSessionKey, active, span });
   }
 
@@ -272,8 +278,23 @@ export function createOpikService(
     for (const [sessionKey, spanHost] of subagentSpanHosts) {
       if (spanHost.active === active) {
         subagentSpanHosts.delete(sessionKey);
+        detachSubagentSpan(sessionKey, spanHost.span);
       }
     }
+  }
+
+  function detachSubagentSpan(sessionKey: string, span: Span): void {
+    detachedSubagentSpans.set(sessionKey, span);
+    if (detachedSubagentSpans.size > MAX_DETACHED_SUBAGENT_SPANS) {
+      const oldest = detachedSubagentSpans.keys().next().value;
+      if (oldest !== undefined) detachedSubagentSpans.delete(oldest);
+    }
+  }
+
+  function takeDetachedSubagentSpan(sessionKey: string): Span | undefined {
+    const span = detachedSubagentSpans.get(sessionKey);
+    detachedSubagentSpans.delete(sessionKey);
+    return span;
   }
 
   function warnMissingAfterToolSessionKey(fallbackMode: string): void {
@@ -620,6 +641,8 @@ export function createOpikService(
       getSubagentSpanHost,
       rememberSubagentSpanHost,
       forgetSubagentSpanHost,
+      takeDetachedSubagentSpan,
+      scheduleFlush,
       safeSpanUpdate,
       safeSpanEnd,
       warn: (message) => log.warn(message),
@@ -886,6 +909,7 @@ export function createOpikService(
         }
       }
       activeTraces.clear();
+      detachedSubagentSpans.clear();
       sessionByAgentId.clear();
       lastActiveSessionKey = undefined;
 
