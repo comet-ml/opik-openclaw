@@ -28,7 +28,7 @@ type SubagentHooksDeps = {
     span: Span,
   ) => void;
   forgetSubagentSpanHost: (sessionKey: string) => void;
-  takeDetachedSubagentSpan: (sessionKey: string) => Span | undefined;
+  takeDetachedSubagentSpan: (sessionKey: string) => Span | "evicted" | undefined;
   scheduleFlush: (reason: string) => void;
   safeSpanUpdate: (span: Span, payload: Record<string, unknown>, reason: string) => void;
   safeSpanEnd: (span: Span, reason: string) => void;
@@ -222,6 +222,10 @@ export function registerSubagentHooks(deps: SubagentHooksDeps): void {
       // The requester's trace already closed. Its span can still be updated, and the requester
       // may be in a later turn by now, so do not attach the outcome to whatever is active.
       const detachedSpan = deps.takeDetachedSubagentSpan(targetSessionKey);
+      if (detachedSpan === "evicted") {
+        deps.warn(`opik: subagent_ended dropped, span no longer tracked (${endReason})`);
+        return;
+      }
       if (detachedSpan) {
         endSpan(detachedSpan);
         deps.scheduleFlush(endReason);

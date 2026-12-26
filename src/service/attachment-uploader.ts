@@ -8,6 +8,7 @@ import {
   DEFAULT_UPLOADED_ATTACHMENT_CACHE_MAX_KEYS,
   LOCAL_ATTACHMENT_UPLOAD_MAGIC_ID,
 } from "./constants.js";
+import { setBounded } from "./helpers.js";
 import { collectMediaPathsFromUnknown, guessMimeType, resolveEntityId } from "./media.js";
 
 type AttachmentsApi = {
@@ -66,14 +67,7 @@ export function createAttachmentUploader(deps: AttachmentUploaderDeps) {
   );
 
   function markUploadedAttachmentKey(key: string): void {
-    uploadedAttachmentKeys.delete(key);
-    uploadedAttachmentKeys.set(key, Date.now());
-
-    while (uploadedAttachmentKeys.size > uploadedAttachmentCacheMaxKeys) {
-      const oldestKey = uploadedAttachmentKeys.keys().next().value as string | undefined;
-      if (!oldestKey) break;
-      uploadedAttachmentKeys.delete(oldestKey);
-    }
+    setBounded(uploadedAttachmentKeys, key, Date.now(), uploadedAttachmentCacheMaxKeys);
   }
 
   function scheduleAttachmentUpload(job: () => Promise<void>): void {

@@ -76,6 +76,7 @@ vi.mock("./service/attachment-uploader.js", () => ({
 // SUT import (after mocks)
 // ---------------------------------------------------------------------------
 import { createOpikService as createOpikServiceWithOptions } from "./service.js";
+import { MAX_DETACHED_SUBAGENT_SPANS } from "./service/constants.js";
 
 // Most tests drive llm_input → agent_end in one tick and expect the old microtask finalize;
 // tests of the late-llm_output grace period pass their own options.
@@ -1773,6 +1774,42 @@ describe("opik service", () => {
         expect(nextTrace.span).not.toHaveBeenCalled();
         expect(mockSubagentSpan.update).toHaveBeenLastCalledWith(
           expect.objectContaining({ metadata: expect.objectContaining({ status: "ended" }) }),
+        );
+      });
+
+      test("drops the outcome when the original span is no longer tracked", async () => {
+        const { hooks, requester, mockSubagentSpan, endSubagent, serviceContext } =
+          await spawnAndEndRequesterTurn();
+        // Later subagents push the first one out of the bounded cache.
+        const busyTrace = opikState.createMockTrace();
+        busyTrace.span.mockImplementation(() => opikState.createMockSpan());
+        mockTraceFn.mockReturnValueOnce(busyTrace);
+        invokeHook(hooks, "llm_input", { model: "m", provider: "p", prompt: "" }, requester);
+        for (let i = 0; i < MAX_DETACHED_SUBAGENT_SPANS; i++) {
+          const childSessionKey = `later-child-${i}`;
+          invokeHook(
+            hooks,
+            "subagent_spawned",
+            { childSessionKey, agentId: "writer", mode: "run", runId: `run-later-${i}` },
+            { requesterSessionKey: "parent-session", childSessionKey },
+          );
+        }
+        invokeHook(hooks, "llm_output", { assistantTexts: ["on it"] }, requester);
+        invokeHook(hooks, "agent_end", { success: true, messages: [] }, requester);
+        await vi.waitFor(() => expect(busyTrace.end).toHaveBeenCalled());
+
+        const nextTrace = opikState.createMockTrace();
+        mockTraceFn.mockReturnValueOnce(nextTrace);
+        invokeHook(hooks, "llm_input", { model: "m", provider: "p", prompt: "" }, requester);
+        nextTrace.span.mockClear();
+        const updates = mockSubagentSpan.update.mock.calls.length;
+
+        endSubagent();
+
+        expect(nextTrace.span).not.toHaveBeenCalled();
+        expect(mockSubagentSpan.update).toHaveBeenCalledTimes(updates);
+        expect(serviceContext.logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining("subagent_ended dropped"),
         );
       });
 

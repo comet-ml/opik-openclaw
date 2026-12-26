@@ -118,6 +118,19 @@ export function formatError(err: unknown): string {
   }
 }
 
+/** Sets a map entry as the newest one and drops the oldest entries over the limit. Returns the dropped keys. */
+export function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): K[] {
+  map.delete(key);
+  map.set(key, value);
+  const evicted: K[] = [];
+  for (const oldestKey of map.keys()) {
+    if (map.size <= maxEntries) break;
+    map.delete(oldestKey);
+    evicted.push(oldestKey);
+  }
+  return evicted;
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
