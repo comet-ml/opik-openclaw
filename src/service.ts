@@ -17,6 +17,8 @@ import {
   DEFAULT_FLUSH_RETRY_COUNT,
   DEFAULT_STALE_SWEEP_INTERVAL_MS,
   DEFAULT_STALE_TRACE_TIMEOUT_MS,
+  MAX_DETACHED_SUBAGENT_SPANS,
+  MAX_EVICTED_SUBAGENT_KEYS,
   MAX_FLUSH_RETRY_DELAY_MS,
   OPIK_CREATED_FROM,
   OPIK_PLUGIN_ID,
@@ -34,6 +36,7 @@ import {
   resolveRunId,
   resolveToolCallId,
   resolveTrigger,
+  setBounded,
   sleep,
 } from "./service/helpers.js";
 import { sanitizeStringForOpik, sanitizeValueForOpik } from "./service/payload-sanitizer.js";
@@ -50,6 +53,11 @@ const subagentSpanHosts = new Map<
   string,
   { hostSessionKey: string; active: ActiveTrace; span: Span }
 >();
+// Spans of subagents that were still running when the requester's trace closed, by child
+// session key. Background subagents usually outlive the turn that spawned them.
+const detachedSubagentSpans = new Map<string, Span>();
+// Subagents whose detached span was evicted, so a late end event is not mistaken for a new one.
+const evictedSubagentKeys = new Map<string, true>();
 const sessionByAgentId = new Map<string, string>();
 let cleanup: (() => void) | null = null;
 let spanSeq = 0;
@@ -112,6 +120,8 @@ function resetSharedRuntimeState(): void {
   client = null;
   activeTraces.clear();
   subagentSpanHosts.clear();
+  detachedSubagentSpans.clear();
+  evictedSubagentKeys.clear();
   sessionByAgentId.clear();
   cleanup = null;
   spanSeq = 0;
@@ -255,6 +265,8 @@ export function createOpikService(
     active: ActiveTrace,
     span: Span,
   ): void {
+    detachedSubagentSpans.delete(sessionKey);
+    evictedSubagentKeys.delete(sessionKey);
     subagentSpanHosts.set(sessionKey, { hostSessionKey, active, span });
   }
 
@@ -272,8 +284,23 @@ export function createOpikService(
     for (const [sessionKey, spanHost] of subagentSpanHosts) {
       if (spanHost.active === active) {
         subagentSpanHosts.delete(sessionKey);
+        detachSubagentSpan(sessionKey, spanHost.span);
       }
     }
+  }
+
+  function detachSubagentSpan(sessionKey: string, span: Span): void {
+    const evicted = setBounded(detachedSubagentSpans, sessionKey, span, MAX_DETACHED_SUBAGENT_SPANS);
+    for (const key of evicted) {
+      setBounded(evictedSubagentKeys, key, true, MAX_EVICTED_SUBAGENT_KEYS);
+    }
+  }
+
+  function takeDetachedSubagentSpan(sessionKey: string): Span | "evicted" | undefined {
+    if (evictedSubagentKeys.delete(sessionKey)) return "evicted";
+    const span = detachedSubagentSpans.get(sessionKey);
+    detachedSubagentSpans.delete(sessionKey);
+    return span;
   }
 
   function warnMissingAfterToolSessionKey(fallbackMode: string): void {
@@ -620,6 +647,8 @@ export function createOpikService(
       getSubagentSpanHost,
       rememberSubagentSpanHost,
       forgetSubagentSpanHost,
+      takeDetachedSubagentSpan,
+      scheduleFlush,
       safeSpanUpdate,
       safeSpanEnd,
       warn: (message) => log.warn(message),
@@ -886,6 +915,8 @@ export function createOpikService(
         }
       }
       activeTraces.clear();
+      detachedSubagentSpans.clear();
+      evictedSubagentKeys.clear();
       sessionByAgentId.clear();
       lastActiveSessionKey = undefined;
 

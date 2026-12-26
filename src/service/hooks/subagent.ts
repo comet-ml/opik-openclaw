@@ -28,6 +28,8 @@ type SubagentHooksDeps = {
     span: Span,
   ) => void;
   forgetSubagentSpanHost: (sessionKey: string) => void;
+  takeDetachedSubagentSpan: (sessionKey: string) => Span | "evicted" | undefined;
+  scheduleFlush: (reason: string) => void;
   safeSpanUpdate: (span: Span, payload: Record<string, unknown>, reason: string) => void;
   safeSpanEnd: (span: Span, reason: string) => void;
   warn: (message: string) => void;
@@ -183,11 +185,61 @@ export function registerSubagentHooks(deps: SubagentHooksDeps): void {
     const targetSessionKey =
       asNonEmptyString(eventObj.targetSessionKey) ?? childSessionKey;
 
+    const endReason = `subagent_ended targetSessionKey=${targetSessionKey ?? "unknown"}`;
+    const endSpan = (endedSpan: Span): void => {
+      const spanUpdate: Record<string, unknown> = {
+        metadata: {
+          status: "ended",
+          targetSessionKey,
+          requesterSessionKey,
+          targetKind: eventObj.targetKind,
+          reason: eventObj.reason,
+          outcome: eventObj.outcome,
+          sendFarewell: eventObj.sendFarewell,
+          endedAt: eventObj.endedAt,
+          accountId: eventObj.accountId,
+          runId: asNonEmptyString(eventObj.runId) ?? asNonEmptyString(ctxObj.runId),
+        },
+      };
+
+      const error = asNonEmptyString(eventObj.error);
+      if (error) {
+        const sanitizedError = sanitizeStringForOpik(error);
+        spanUpdate.output = { error: sanitizedError };
+        spanUpdate.errorInfo = {
+          exceptionType: "SubagentError",
+          message: sanitizedError,
+          traceback: sanitizedError,
+        };
+      }
+
+      deps.safeSpanUpdate(endedSpan, spanUpdate, endReason);
+      deps.safeSpanEnd(endedSpan, endReason);
+    };
+
     const existingHost = targetSessionKey ? deps.getSubagentSpanHost(targetSessionKey) : undefined;
+    if (!existingHost && targetSessionKey) {
+      // The requester's trace already closed. Its span can still be updated, and the requester
+      // may be in a later turn by now, so do not attach the outcome to whatever is active.
+      const detachedSpan = deps.takeDetachedSubagentSpan(targetSessionKey);
+      if (detachedSpan === "evicted") {
+        deps.warn(`opik: subagent_ended dropped, span no longer tracked (${endReason})`);
+        return;
+      }
+      if (detachedSpan) {
+        endSpan(detachedSpan);
+        deps.scheduleFlush(endReason);
+        return;
+      }
+    }
+
     const host = existingHost
       ? { sessionKey: existingHost.hostSessionKey, active: existingHost.active, parent: existingHost.span }
       : deps.resolveSubagentSpanContainer({ requesterSessionKey, childSessionKey, targetSessionKey });
-    if (!host) return;
+    if (!host) {
+      deps.warn(`opik: subagent_ended dropped, no span or active trace (${endReason})`);
+      return;
+    }
 
     deps.rememberSessionCorrelation(host.sessionKey);
     host.active.lastActivityAt = Date.now();
@@ -215,39 +267,7 @@ export function registerSubagentHooks(deps: SubagentHooksDeps): void {
       }
     }
 
-    const spanUpdate: Record<string, unknown> = {
-      metadata: {
-        status: "ended",
-        targetSessionKey,
-        requesterSessionKey,
-        targetKind: eventObj.targetKind,
-        reason: eventObj.reason,
-        outcome: eventObj.outcome,
-        sendFarewell: eventObj.sendFarewell,
-        endedAt: eventObj.endedAt,
-        accountId: eventObj.accountId,
-        runId: asNonEmptyString(eventObj.runId) ?? asNonEmptyString(ctxObj.runId),
-      },
-    };
-
-    const error = asNonEmptyString(eventObj.error);
-    if (error) {
-      const sanitizedError = sanitizeStringForOpik(error);
-      spanUpdate.output = { error: sanitizedError };
-      spanUpdate.errorInfo = {
-        exceptionType: "SubagentError",
-        message: sanitizedError,
-        traceback: sanitizedError,
-      };
-    }
-
-    deps.safeSpanUpdate(
-      span,
-      spanUpdate,
-      `subagent_ended targetSessionKey=${targetSessionKey ?? "unknown"}`,
-    );
-
-    deps.safeSpanEnd(span, `subagent_ended targetSessionKey=${targetSessionKey ?? "unknown"}`);
+    endSpan(span);
     if (targetSessionKey) {
       host.active.subagentSpans.delete(targetSessionKey);
       deps.forgetSubagentSpanHost(targetSessionKey);

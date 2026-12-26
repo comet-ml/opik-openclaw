@@ -76,6 +76,7 @@ vi.mock("./service/attachment-uploader.js", () => ({
 // SUT import (after mocks)
 // ---------------------------------------------------------------------------
 import { createOpikService as createOpikServiceWithOptions } from "./service.js";
+import { MAX_DETACHED_SUBAGENT_SPANS } from "./service/constants.js";
 
 // Most tests drive llm_input → agent_end in one tick and expect the old microtask finalize;
 // tests of the late-llm_output grace period pass their own options.
@@ -1692,6 +1693,138 @@ describe("opik service", () => {
         }),
       );
       expect(mockSubagentSpan.end).toHaveBeenCalledTimes(1);
+    });
+
+    describe("when the subagent outlives the requester's turn", () => {
+      async function spawnAndEndRequesterTurn() {
+        const { api, hooks } = createApi();
+        const mockTrace = opikState.createMockTrace();
+        const mockSubagentSpan = opikState.createMockSpan();
+        mockTrace.span
+          .mockReturnValueOnce(opikState.createMockSpan())
+          .mockReturnValueOnce(mockSubagentSpan);
+        mockTraceFn.mockReturnValueOnce(mockTrace);
+
+        const service = createOpikService(api as any);
+        const serviceContext = createServiceContext() as any;
+        await service.start(serviceContext);
+
+        const requester = agentCtx("parent-session", { agentId: "parent-agent" });
+        invokeHook(hooks, "llm_input", { model: "m", provider: "p", prompt: "" }, requester);
+        invokeHook(
+          hooks,
+          "subagent_spawned",
+          { childSessionKey: "child-session", agentId: "writer", mode: "run", runId: "run-sub-1" },
+          { requesterSessionKey: "parent-session", childSessionKey: "child-session" },
+        );
+        invokeHook(hooks, "llm_output", { assistantTexts: ["on it"] }, requester);
+        invokeHook(hooks, "agent_end", { success: true, messages: [] }, requester);
+        await vi.waitFor(() => expect(mockTrace.end).toHaveBeenCalled());
+
+        const endSubagent = () =>
+          invokeHook(
+            hooks,
+            "subagent_ended",
+            {
+              targetSessionKey: "child-session",
+              targetKind: "subagent",
+              reason: "failed",
+              outcome: "error",
+              error: "boom",
+              runId: "run-sub-1",
+            },
+            { requesterSessionKey: "parent-session", childSessionKey: "child-session" },
+          );
+        return { hooks, requester, mockSubagentSpan, endSubagent, serviceContext };
+      }
+
+      test("records the outcome on the original span and flushes it", async () => {
+        const { mockSubagentSpan, endSubagent } = await spawnAndEndRequesterTurn();
+        await vi.waitFor(() => expect(mockFlush).toHaveBeenCalled());
+        mockFlush.mockClear();
+
+        endSubagent();
+
+        expect(mockSubagentSpan.update).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            metadata: expect.objectContaining({
+              status: "ended",
+              outcome: "error",
+              reason: "failed",
+              runId: "run-sub-1",
+            }),
+            errorInfo: expect.objectContaining({ message: "boom" }),
+          }),
+        );
+        expect(mockSubagentSpan.end.mock.invocationCallOrder.at(-1)).toBeGreaterThan(
+          mockSubagentSpan.update.mock.invocationCallOrder.at(-1)!,
+        );
+        await vi.waitFor(() => expect(mockFlush).toHaveBeenCalledTimes(1));
+      });
+
+      test("does not attach the outcome to the requester's next turn", async () => {
+        const { hooks, requester, mockSubagentSpan, endSubagent } = await spawnAndEndRequesterTurn();
+        const nextTrace = opikState.createMockTrace();
+        mockTraceFn.mockReturnValueOnce(nextTrace);
+        invokeHook(hooks, "llm_input", { model: "m", provider: "p", prompt: "" }, requester);
+        nextTrace.span.mockClear();
+
+        endSubagent();
+
+        expect(nextTrace.span).not.toHaveBeenCalled();
+        expect(mockSubagentSpan.update).toHaveBeenLastCalledWith(
+          expect.objectContaining({ metadata: expect.objectContaining({ status: "ended" }) }),
+        );
+      });
+
+      test("drops the outcome when the original span is no longer tracked", async () => {
+        const { hooks, requester, mockSubagentSpan, endSubagent, serviceContext } =
+          await spawnAndEndRequesterTurn();
+        // Later subagents push the first one out of the bounded cache.
+        const busyTrace = opikState.createMockTrace();
+        busyTrace.span.mockImplementation(() => opikState.createMockSpan());
+        mockTraceFn.mockReturnValueOnce(busyTrace);
+        invokeHook(hooks, "llm_input", { model: "m", provider: "p", prompt: "" }, requester);
+        for (let i = 0; i < MAX_DETACHED_SUBAGENT_SPANS; i++) {
+          const childSessionKey = `later-child-${i}`;
+          invokeHook(
+            hooks,
+            "subagent_spawned",
+            { childSessionKey, agentId: "writer", mode: "run", runId: `run-later-${i}` },
+            { requesterSessionKey: "parent-session", childSessionKey },
+          );
+        }
+        invokeHook(hooks, "llm_output", { assistantTexts: ["on it"] }, requester);
+        invokeHook(hooks, "agent_end", { success: true, messages: [] }, requester);
+        await vi.waitFor(() => expect(busyTrace.end).toHaveBeenCalled());
+
+        const nextTrace = opikState.createMockTrace();
+        mockTraceFn.mockReturnValueOnce(nextTrace);
+        invokeHook(hooks, "llm_input", { model: "m", provider: "p", prompt: "" }, requester);
+        nextTrace.span.mockClear();
+        const updates = mockSubagentSpan.update.mock.calls.length;
+
+        endSubagent();
+
+        expect(nextTrace.span).not.toHaveBeenCalled();
+        expect(mockSubagentSpan.update).toHaveBeenCalledTimes(updates);
+        expect(serviceContext.logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining("subagent_ended dropped"),
+        );
+      });
+
+      test("logs an event that matches no span or trace", async () => {
+        const { endSubagent, mockSubagentSpan, serviceContext } = await spawnAndEndRequesterTurn();
+        endSubagent();
+        const updates = mockSubagentSpan.update.mock.calls.length;
+
+        endSubagent();
+
+        expect(mockSubagentSpan.update).toHaveBeenCalledTimes(updates);
+        expect(serviceContext.logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining("subagent_ended dropped"),
+        );
+      });
     });
 
     test("records delivery-target metadata on active subagent span", async () => {
